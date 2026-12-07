@@ -61,6 +61,7 @@ MAX_PROVIDER_CALLS_PER_MINUTE = 40
 VERIFICATION_FILE = (
     Path(__file__).resolve().parent / "bondville_verification.json"
 )
+OPEN_METEO_API_KEY = os.environ.get("OPEN_METEO_API_KEY", "").strip()
 
 _cache = OrderedDict()
 _provider_call_times = deque()
@@ -173,8 +174,97 @@ def reserve_provider_call():
 
         _provider_call_times.append(now)
 
-
 def retrieve_forecast(req):
+    lat, lon = rounded_coordinates(req)
+    key = (lat, lon)
+
+
+    cached = cache_get(key)
+
+
+    if cached is not None:
+        return cached["data"], cached["retrieved_at"], True
+
+
+    reserve_provider_call()
+
+
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "hourly": ",".join(HOURLY_VARIABLES),
+        "temperature_unit": "celsius",
+        "wind_speed_unit": "ms",
+        "timezone": "GMT",
+        "timeformat": "unixtime",
+        "forecast_days": 3,
+    }
+
+
+    if OPEN_METEO_API_KEY:
+        base_url = "https://customer-api.open-meteo.com/v1/forecast"
+        params["apikey"] = OPEN_METEO_API_KEY
+    else:
+        base_url = "https://api.open-meteo.com/v1/forecast"
+
+
+    data = None
+
+
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                base_url,
+                params=params,
+                headers={"User-Agent": "SolarMapping-student-project"},
+                timeout=20,
+            )
+
+
+            if response.status_code == 200:
+                data = response.json()
+                break
+
+
+            logger.error(
+                "Open-Meteo HTTP %s: %s",
+                response.status_code,
+                response.text[:300],
+            )
+
+
+        except requests.RequestException as exc:
+            logger.error("Open-Meteo request failed: %r", type(exc).__name__)
+
+
+        except ValueError as exc:
+            logger.error("Open-Meteo returned unreadable JSON: %r", exc)
+
+
+        if attempt == 0:
+            time.sleep(1.5)
+
+
+    if data is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not retrieve weather data. Try again shortly.",
+        )
+
+
+    if not isinstance(data, dict) or "hourly" not in data:
+        raise HTTPException(
+            status_code=502,
+            detail="The weather provider returned an unexpected response.",
+        )
+
+
+    retrieved_at = datetime.now(timezone.utc).isoformat()
+    cache_put(key, data, retrieved_at)
+
+
+    return data, retrieved_at, False
+
     lat, lon = rounded_coordinates(req)
     key = (lat, lon)
 
@@ -241,8 +331,7 @@ def retrieve_forecast(req):
     retrieved_at = datetime.now(timezone.utc).isoformat()
     cache_put(key, data, retrieved_at)
 
-    return data, retrieved_at, False
-
+    return data, retrieved_at, Fals
 
 def required_number(values, index):
     value = float(values[index])
